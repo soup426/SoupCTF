@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Wordlists (can be large; users add their own)
+wordlists/*.txt
+
+# Session history lives in ~/.ctf-agent/
+# (nothing to ignore here, it's outside the repo)
+
+# Streamlit cache
+.streamlit/secrets.toml
+
+# API keys / env
+.env
+*.env
+
+# OS
+.DS_Store
+Thumbs.db
