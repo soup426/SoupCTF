@@ -24,7 +24,7 @@ TOOL_REGISTRY = [
     ("hashcat",    "passwords",  "apt install hashcat"),
     ("hashid",     "passwords",  "pip install hashid"),
     ("xxd",        "forensics",  "apt install xxd"),
-    ("volatility3","memory",     "pip install volatility3"),
+    ("vol",        "memory",     "pip install volatility3"),
 ]
 
 
