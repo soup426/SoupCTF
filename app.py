@@ -469,29 +469,44 @@ def run_solve_ui(
         if not s["done"]:
             if col_stop.button("Stop", key=f"stop_{s['id']}"):
                 s["cancel"].set()
+            st.info("Solving… results appear below as they arrive.", icon="⏳")
 
         # Per-agent status
         _mc_disp = s.get("model_config", st.session_state.model_config)
         _max_iters = 20  # run_specialist always caps at 20 total
         agent_status: dict[str, str] = {}
+        agent_model: dict[str, str] = {}   # last model used per agent
         for event in s["events"]:
             if event.type == "progress":
-                agent_status[event.agent] = f'iter {event.meta.get("iteration","?")} / {_max_iters}'
+                agent_status[event.agent] = str(event.meta.get("iteration", "?"))
             elif event.type == "status" and event.agent in categories:
-                # Show local vs Claude indicator alongside iteration
                 lbl = "local" if "[local" in event.content else "claude"
-                existing = agent_status.get(event.agent, "")
-                if existing and "iter" in existing:
-                    agent_status[event.agent] = existing.split(" ·")[0] + f" · {lbl}"
+                agent_model[event.agent] = lbl
             elif event.type in ("done", "cancelled"):
                 agent_status[event.agent] = "done" if event.type == "done" else "stopped"
 
+        is_done = s["done"]
         cols = st.columns(len(categories))
         for i, cat in enumerate(categories):
-            c   = AGENT_COLORS.get(cat, "#8b949e")
-            msg = agent_status.get(cat, "waiting")
-            cols[i].markdown(f'<p style="font-size:.75rem;color:{c}">{cat} — {msg}</p>',
-                             unsafe_allow_html=True)
+            c        = AGENT_COLORS.get(cat, "#8b949e")
+            iter_str = agent_status.get(cat, "")
+            mdl      = agent_model.get(cat, "")
+            final    = iter_str in ("done", "stopped", "")
+
+            if final:
+                label = iter_str or ("done" if is_done else "waiting…")
+                cols[i].markdown(
+                    f'<p style="font-size:.8rem;color:{c};margin:0">'
+                    f'<b>{cat.replace("_"," ")}</b> — {label}</p>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                mdl_tag = f' <span style="color:#6e7681">via {mdl}</span>' if mdl else ""
+                cols[i].markdown(
+                    f'<p style="font-size:.8rem;color:{c};margin:0">'
+                    f'<b>{cat.replace("_"," ")}</b> — ⏳ iter {iter_str} / {_max_iters}{mdl_tag}</p>',
+                    unsafe_allow_html=True,
+                )
 
         # Answers
         answers_slot = st.empty()

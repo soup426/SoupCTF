@@ -1945,6 +1945,7 @@ def run_specialist(
     tool_sig_history: list[str] = []   # rolling window for cycle detection (A→B→A→B)
     response = None  # guard: ensure defined even if loop body never executes
     answers_submitted = 0              # track submit_answer calls to detect idle-after-submit
+    idle_after_answer = 0              # consecutive idle iters after last answer (break at 2)
 
     MAX_ITERS = 20
     for iteration in range(MAX_ITERS):
@@ -1974,7 +1975,7 @@ def run_specialist(
 
         if use_local:
             try:
-                response = _ollama_call(system, _trim_messages(messages), max_tokens=8000,
+                response = _ollama_call(system, _trim_messages(messages), max_tokens=4000,
                                         local_model=local_model)
                 yield Event("status", f"[local {local_model}] iter {iteration + 1}", agent=category)
             except Exception as e:
@@ -2064,13 +2065,17 @@ def run_specialist(
                 stuck_count = 0
 
         if tool_results:
+            idle_after_answer = 0  # reset: model is still doing work
             messages.append({"role": "assistant", "content": _blocks_to_dicts(response.content)})
             messages.append({"role": "user", "content": tool_results})
         elif use_local:
             # Local model made no tool calls.
-            # If answers were already submitted and the model is now idle, we're done.
+            # Require 2 consecutive idle iters after any answer before stopping —
+            # gives the model one transition turn to move on to the next question.
             if answers_submitted > 0:
-                break
+                idle_after_answer += 1
+                if idle_after_answer >= 2:
+                    break
             # Otherwise let stuck detection accumulate so it can escalate to Claude.
         else:
             break
@@ -2232,7 +2237,7 @@ def run_chat_turn(
 
         if use_local:
             try:
-                response = _ollama_call(system, _trim_messages(msgs), max_tokens=8000, local_model=local_model)
+                response = _ollama_call(system, _trim_messages(msgs), max_tokens=4000, local_model=local_model)
                 yield Event("status", f"[local {local_model}] chat iter {iteration + 1}", agent=category)
             except Exception as e:
                 yield Event("status", f"Local model error ({e}) — switching to Claude", agent=category)
