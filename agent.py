@@ -9,9 +9,11 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import urlparse, urlunparse
 
 import anthropic
 import requests
@@ -41,9 +43,10 @@ CONFIDENCE_THRESHOLD = 0.6
 _client_cache: dict[str, _OpenAI] = {}
 
 def _get_local_client(base_url: str = LOCAL_BASE_URL) -> _OpenAI:
-    if base_url not in _client_cache:
-        _client_cache[base_url] = _OpenAI(base_url=base_url, api_key="ollama")
-    return _client_cache[base_url]
+    normalized = base_url.rstrip("/")
+    if normalized not in _client_cache:
+        _client_cache[normalized] = _OpenAI(base_url=normalized, api_key="ollama")
+    return _client_cache[normalized]
 
 # Sentinel for parallel worker completion
 _DONE = object()
@@ -86,16 +89,26 @@ class _FakeResp:
 
 def _tags_url(base_url: str) -> str:
     """Convert an OpenAI-compat base_url to the Ollama /api/tags endpoint."""
-    return base_url.rstrip("/").removesuffix("/v1").rstrip("/") + "/api/tags"
+    parsed = urlparse(base_url.rstrip("/"))
+    return urlunparse(parsed._replace(path="/api/tags"))
 
+
+_models_cache: dict[str, tuple[list[str], float]] = {}
+_MODELS_TTL = 30  # seconds
 
 def _list_local_models(base_url: str = LOCAL_BASE_URL) -> list[str]:
     """Return names of all models available in the Ollama instance at base_url."""
+    now = time.monotonic()
+    cached = _models_cache.get(base_url)
+    if cached and now - cached[1] < _MODELS_TTL:
+        return cached[0]
     try:
         r = requests.get(_tags_url(base_url), timeout=2)
-        return [m["name"] for m in r.json().get("models", [])]
+        result = [m["name"] for m in r.json().get("models", [])]
     except Exception:
-        return []
+        result = []
+    _models_cache[base_url] = (result, now)
+    return result
 
 
 _avail_cache: dict[str, tuple[bool, float]] = {}
@@ -214,14 +227,16 @@ def _extract_text_tool_calls(text: str) -> list[_TulBlock]:
 
 def _ollama_call(system: str, messages: list, max_tokens: int = 8000,
                  local_model: str = LOCAL_MODEL,
-                 base_url: str = LOCAL_BASE_URL) -> _FakeResp:
+                 base_url: str = LOCAL_BASE_URL,
+                 tools: list | None = None) -> _FakeResp:
     """Call Ollama via OpenAI-compatible API; return mock Anthropic-shaped response."""
+    tool_defs = tools if tools is not None else TOOL_DEFINITIONS
     openai_tools = [
         {"type": "function", "function": {
             "name": t["name"], "description": t["description"],
             "parameters": t["input_schema"],
         }}
-        for t in TOOL_DEFINITIONS
+        for t in tool_defs
     ]
     resp = _get_local_client(base_url).chat.completions.create(
         model=local_model,
@@ -717,60 +732,69 @@ def _tool_hash_lookup(params: dict) -> str:
 
     results: list[str] = [f"Hash: {hash_val}", f"Detected type: {detected}"]
 
-    # 1. md5decrypt.net
     TYPE_MAP = {"md5": "md5", "sha1": "sha1", "sha256": "sha256",
                 "ntlm": "ntlm", "mysql": "mysql4"}
     api_type = TYPE_MAP.get(detected, "md5")
-    try:
-        resp = requests.get(
-            "https://md5decrypt.net/en/Api/api.php",
-            params={"hash": hash_val, "hash_type": api_type,
-                    "email": "a@b.com", "code": "code1"},
-            timeout=8,
-        )
-        text = resp.text.strip()
-        if text and not text.startswith("ERROR") and text not in ("", "HASH NOT FOUND", "NOT FOUND"):
-            results.append(f"md5decrypt.net: FOUND → {text}")
-        else:
-            results.append(f"md5decrypt.net: not found ({text})")
-    except Exception as e:
-        results.append(f"md5decrypt.net: error ({e})")
 
-    # 2. nitrxgen (MD5 only, fast rainbow table)
-    if detected == "md5":
+    def _check_md5decrypt() -> str:
         try:
             resp = requests.get(
-                f"https://www.nitrxgen.net/md5db/{hash_val}",
+                "https://md5decrypt.net/en/Api/api.php",
+                params={"hash": hash_val, "hash_type": api_type,
+                        "email": "a@b.com", "code": "code1"},
                 timeout=8,
             )
             text = resp.text.strip()
-            if text:
-                results.append(f"nitrxgen: FOUND → {text}")
-            else:
-                results.append("nitrxgen: not found")
+            if text and not text.startswith("ERROR") and text not in ("", "HASH NOT FOUND", "NOT FOUND"):
+                return f"md5decrypt.net: FOUND → {text}"
+            return f"md5decrypt.net: not found ({text})"
         except Exception as e:
-            results.append(f"nitrxgen: error ({e})")
+            return f"md5decrypt.net: error ({e})"
 
-    # 3. hashes.com decrypt endpoint
-    try:
-        resp = requests.post(
-            "https://hashes.com/en/api/decrypt",
-            json={"hashes": [hash_val]},
-            headers={"Content-Type": "application/json"},
-            timeout=8,
-        )
-        data = resp.json()
-        found = data.get("found", [])
-        if found:
-            plain = found[0].get("plaintext", "")
-            if plain:
-                results.append(f"hashes.com: FOUND → {plain}")
-            else:
-                results.append("hashes.com: not found")
-        else:
-            results.append("hashes.com: not found")
-    except Exception as e:
-        results.append(f"hashes.com: error ({e})")
+    def _check_nitrxgen() -> str | None:
+        if detected != "md5":
+            return None
+        try:
+            resp = requests.get(f"https://www.nitrxgen.net/md5db/{hash_val}", timeout=8)
+            text = resp.text.strip()
+            return f"nitrxgen: FOUND → {text}" if text else "nitrxgen: not found"
+        except Exception as e:
+            return f"nitrxgen: error ({e})"
+
+    def _check_hashes_com() -> str:
+        try:
+            resp = requests.post(
+                "https://hashes.com/en/api/decrypt",
+                json={"hashes": [hash_val]},
+                headers={"Content-Type": "application/json"},
+                timeout=8,
+            )
+            found = resp.json().get("found", [])
+            plain = found[0].get("plaintext", "") if found else ""
+            return f"hashes.com: FOUND → {plain}" if plain else "hashes.com: not found"
+        except Exception as e:
+            return f"hashes.com: error ({e})"
+
+    # Run all three lookups concurrently — total time = slowest, not sum
+    with ThreadPoolExecutor(max_workers=3) as _ex:
+        futures = {
+            _ex.submit(_check_md5decrypt): "md5decrypt",
+            _ex.submit(_check_nitrxgen):   "nitrxgen",
+            _ex.submit(_check_hashes_com): "hashes.com",
+        }
+        lookup_results: dict[str, str] = {}
+        for fut in as_completed(futures, timeout=12):
+            key = futures[fut]
+            try:
+                val = fut.result()
+                if val is not None:
+                    lookup_results[key] = val
+            except Exception as e:
+                lookup_results[key] = f"{key}: error ({e})"
+
+    for key in ("md5decrypt", "nitrxgen", "hashes.com"):
+        if key in lookup_results:
+            results.append(lookup_results[key])
 
     # Summary
     found_any = any("FOUND →" in r for r in results)
@@ -1262,6 +1286,9 @@ def pre_analyze_challenge(description: str, workspace: Path) -> "Iterator[Event]
     if workspace_files:
         yield Event("status", "Pre-analysis: examining workspace files…", agent="orchestrator")
 
+    # Cache decoded text per file so the hash-collection pass below can reuse it
+    _file_text_cache: dict[str, str] = {}
+
     for fpath in workspace_files:
         file_lines: list[str] = []
 
@@ -1297,6 +1324,7 @@ def pre_analyze_challenge(description: str, workspace: Path) -> "Iterator[Event]
             if entropy < 6.0:
                 try:
                     text_content = raw.decode("utf-8", errors="replace")
+                    _file_text_cache[str(fpath)] = text_content  # reuse below
                     for cand in _extract_candidates(text_content):
                         fp = _fingerprint_string(cand)
                         if fp:
@@ -1341,10 +1369,10 @@ def pre_analyze_challenge(description: str, workspace: Path) -> "Iterator[Event]
         if re.fullmatch(r'[0-9a-fA-F]+', cand) and len(cand) in {32, 40, 56, 64, 96, 128}:
             hash_candidates.append(cand)
 
-    # Also collect hashes from file content
+    # Also collect hashes from file content — reuse cached decoded text where available
     for fpath in workspace_files:
         try:
-            text_content = fpath.read_bytes().decode("utf-8", errors="replace")
+            text_content = _file_text_cache.get(str(fpath)) or fpath.read_bytes().decode("utf-8", errors="replace")
             for cand in _extract_candidates(text_content):
                 if (re.fullmatch(r'[0-9a-fA-F]+', cand)
                         and len(cand) in {32, 40, 56, 64, 96, 128}
@@ -1986,7 +2014,10 @@ def run_specialist(
 
         # Near-cap warning: nudge model to submit what it has and stop looping
         remaining = MAX_ITERS - iteration
-        if remaining == 3:
+        if remaining == 3 and not any(
+            isinstance(m.get("content"), str) and "[SYSTEM]" in m["content"]
+            for m in messages if m["role"] == "user"
+        ):
             messages.append({
                 "role": "user",
                 "content": (
@@ -2006,7 +2037,8 @@ def run_specialist(
         if use_local:
             try:
                 response = _ollama_call(system, _trim_messages(messages), max_tokens=4000,
-                                        local_model=local_model, base_url=base_url)
+                                        local_model=local_model, base_url=base_url,
+                                        tools=_get_tools_for_category(category))
                 yield Event("status", f"[local {local_model}] iter {iteration + 1}", agent=category)
             except Exception as e:
                 yield Event("status", f"Local model error ({e}) — switching to Claude", agent=category)
@@ -2276,7 +2308,9 @@ def run_chat_turn(
 
         if use_local:
             try:
-                response = _ollama_call(system, _trim_messages(msgs), max_tokens=4000, local_model=local_model, base_url=base_url)
+                response = _ollama_call(system, _trim_messages(msgs), max_tokens=4000,
+                                        local_model=local_model, base_url=base_url,
+                                        tools=_get_tools_for_category(category))
                 yield Event("status", f"[local {local_model}] chat iter {iteration + 1}", agent=category)
             except Exception as e:
                 yield Event("status", f"Local model error ({e}) — switching to Claude", agent=category)
@@ -2470,7 +2504,8 @@ def run_reviewer(
         if use_local:
             try:
                 response = _ollama_call(REVIEWER_SYSTEM, _trim_messages(messages), max_tokens=4000,
-                                        local_model=local_model, base_url=base_url)
+                                        local_model=local_model, base_url=base_url,
+                                        tools=TOOL_DEFINITIONS)
                 yield Event("status", f"[local {local_model}] review iter {iteration + 1}",
                             agent="reviewer")
             except Exception as e:

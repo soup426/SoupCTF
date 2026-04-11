@@ -607,10 +607,20 @@ def run_solve_ui(
                 threading.Thread(target=_rev_run, daemon=True).start()
                 _rerun()
 
-        # Files tab
+        # Files tab — build list once after solve completes; avoid rglob on every poll
         if files_tab and has_workspace:
-            ws_path   = Path(s["workspace_path"])
-            file_list = sorted(f for f in ws_path.rglob("*") if f.is_file())
+            ws_path = Path(s["workspace_path"])
+            if "_cached_file_list" not in s:
+                safe_files = []
+                for f in ws_path.rglob("*"):
+                    try:
+                        if f.is_file() and f.exists():
+                            f.stat()  # verify accessible
+                            safe_files.append(f)
+                    except (OSError, PermissionError):
+                        pass
+                s["_cached_file_list"] = sorted(safe_files)
+            file_list = s["_cached_file_list"]
             if file_list:
                 for f in file_list:
                     rel  = str(f.relative_to(ws_path))
