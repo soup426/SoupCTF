@@ -13,11 +13,13 @@ from pathlib import Path
 
 import streamlit as st
 
+import json as _json
+
 from agent import (
     classify_challenge, run_parallel_challenges, run_chat_turn,
     run_reviewer, Event, CATEGORIES,
     LOCAL_MODEL, FALLBACK_MODEL, CLAUDE_MODELS, LOCAL_ITERATIONS, STUCK_THRESHOLD,
-    _list_local_models,
+    LOCAL_BASE_URL, _list_local_models,
 )
 from history import save_session, load_sessions, clear_history
 from tools_check import check_tools, tool_summary
@@ -594,7 +596,8 @@ def run_solve_ui(
                         for ev in run_reviewer(_ch, _cats, _ws, _evts, _ans, _cancel,
                                                fallback_model=_mc["fallback_model"],
                                                local_model=_mc["local_model"],
-                                               pre_analysis=_pa):
+                                               pre_analysis=_pa,
+                                               base_url=_mc.get("base_url", LOCAL_BASE_URL)):
                             _q.put(ev)
                     except Exception as exc:
                         _q.put(Event("error", str(exc), agent="reviewer"))
@@ -698,7 +701,8 @@ def run_solve_ui(
                             for ev in run_chat_turn(_cat, _msgs, _lr, _msg, _ws, _cancel,
                                                     fallback_model=_mc["fallback_model"],
                                                     local_model=_mc["local_model"],
-                                                    local_iterations=_mc["local_iterations"]):
+                                                    local_iterations=_mc["local_iterations"],
+                                                    base_url=_mc.get("base_url", LOCAL_BASE_URL)):
                                 _q.put(ev)
                         except Exception as exc:
                             _q.put(Event("error", str(exc), agent=_cat))
@@ -740,7 +744,13 @@ def run_solve_ui(
                 "first_steps": [],
             }
         else:
-            classification = classify_challenge(description, list(file_data.keys()))
+            _mc_b = st.session_state.model_config
+            classification = classify_challenge(
+                description, list(file_data.keys()),
+                local_model=_mc_b["local_model"] or "",
+                fallback_model=_mc_b["fallback_model"],
+                base_url=_mc_b.get("base_url", LOCAL_BASE_URL),
+            )
 
         classifying.empty()
 
@@ -800,6 +810,7 @@ def run_solve_ui(
             fallback_model=_mc["fallback_model"],
             local_iterations=_mc["local_iterations"],
             stuck_threshold=_mc["stuck_threshold"],
+            base_url=_mc.get("base_url", LOCAL_BASE_URL),
         ):
             if event.agent in status_slots:
                 c = AGENT_COLORS.get(event.agent, "#8b949e")
@@ -891,16 +902,33 @@ def _activity_panel():
 # Session state
 # ---------------------------------------------------------------------------
 
+_CONFIG_FILE = Path.home() / ".ctf-agent" / "config.json"
+
+
+def _load_config() -> dict:
+    try:
+        return _json.loads(_CONFIG_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def _save_config(cfg: dict):
+    _CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _CONFIG_FILE.write_text(_json.dumps(cfg, indent=2))
+
+
 if "batch_queue" not in st.session_state:
     st.session_state.batch_queue = []
 if "_solve" not in st.session_state:
     st.session_state._solve = None
 if "model_config" not in st.session_state:
+    _saved = _load_config()
     st.session_state.model_config = {
-        "local_model":      LOCAL_MODEL,
-        "fallback_model":   FALLBACK_MODEL,
-        "local_iterations": LOCAL_ITERATIONS,
-        "stuck_threshold":  STUCK_THRESHOLD,
+        "local_model":      _saved.get("local_model", LOCAL_MODEL),
+        "fallback_model":   _saved.get("fallback_model", FALLBACK_MODEL),
+        "local_iterations": _saved.get("local_iterations", LOCAL_ITERATIONS),
+        "stuck_threshold":  _saved.get("stuck_threshold", STUCK_THRESHOLD),
+        "base_url":         _saved.get("base_url", LOCAL_BASE_URL),
     }
 
 
@@ -931,7 +959,12 @@ with st.sidebar:
 
     # Models
     with st.expander("Models", expanded=True):
-        _ollama_models = _list_local_models()
+        sel_url = st.text_input(
+            "Ollama URL",
+            value=st.session_state.model_config.get("base_url", LOCAL_BASE_URL),
+            help="Base URL for the Ollama OpenAI-compatible API (e.g. http://10.0.0.161:11434/v1)",
+        )
+        _ollama_models = _list_local_models(sel_url)
         _local_opts    = ["none (Claude only)"] + _ollama_models
         _cur_local     = st.session_state.model_config["local_model"] or "none (Claude only)"
         _local_idx     = _local_opts.index(_cur_local) if _cur_local in _local_opts else 0
@@ -956,12 +989,16 @@ with st.sidebar:
             value=st.session_state.model_config["stuck_threshold"],
             help="Consecutive stuck iterations before escalating to Claude.",
         )
-        st.session_state.model_config = {
+        _new_mc = {
             "local_model":      None if sel_local == "none (Claude only)" else sel_local,
             "fallback_model":   sel_claude,
             "local_iterations": sel_iters,
             "stuck_threshold":  sel_stuck,
+            "base_url":         sel_url or LOCAL_BASE_URL,
         }
+        if _new_mc != st.session_state.model_config:
+            st.session_state.model_config = _new_mc
+            _save_config(_new_mc)
         mc = st.session_state.model_config
         if mc["local_model"]:
             st.caption(f"**{mc['local_model']}** → stuck ×{mc['stuck_threshold']} → **{mc['fallback_model']}**")
@@ -1103,6 +1140,7 @@ with tab_single:
                     description, list(file_data.keys()),
                     local_model=mc["local_model"] or "",
                     fallback_model=mc["fallback_model"],
+                    base_url=mc.get("base_url", LOCAL_BASE_URL),
                 )
 
             if hint:
@@ -1134,6 +1172,7 @@ with tab_single:
                             fallback_model=_mc["fallback_model"],
                             local_iterations=_mc["local_iterations"],
                             stuck_threshold=_mc["stuck_threshold"],
+                            base_url=_mc.get("base_url", LOCAL_BASE_URL),
                         ):
                             _q.put(event)
                         ws_dest = Path.home() / ".ctf-agent" / "workspaces" / _sid

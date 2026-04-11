@@ -37,7 +37,13 @@ LOCAL_ITERATIONS     = 20   # default: try local for ALL iterations (Claude is l
 STUCK_THRESHOLD      = 5    # consecutive no-progress iters before escalating to Claude
 CONFIDENCE_THRESHOLD = 0.6
 
-_local_client = _OpenAI(base_url=LOCAL_BASE_URL, api_key="ollama")
+# Client cache keyed by base_url — avoids creating a new OpenAI client on every call
+_client_cache: dict[str, _OpenAI] = {}
+
+def _get_local_client(base_url: str = LOCAL_BASE_URL) -> _OpenAI:
+    if base_url not in _client_cache:
+        _client_cache[base_url] = _OpenAI(base_url=base_url, api_key="ollama")
+    return _client_cache[base_url]
 
 # Sentinel for parallel worker completion
 _DONE = object()
@@ -78,10 +84,15 @@ class _FakeResp:
 # Local LLM helpers
 # ---------------------------------------------------------------------------
 
-def _list_local_models() -> list[str]:
-    """Return names of all models currently loaded in Ollama."""
+def _tags_url(base_url: str) -> str:
+    """Convert an OpenAI-compat base_url to the Ollama /api/tags endpoint."""
+    return base_url.rstrip("/").removesuffix("/v1").rstrip("/") + "/api/tags"
+
+
+def _list_local_models(base_url: str = LOCAL_BASE_URL) -> list[str]:
+    """Return names of all models available in the Ollama instance at base_url."""
     try:
-        r = requests.get("http://localhost:11434/api/tags", timeout=2)
+        r = requests.get(_tags_url(base_url), timeout=2)
         return [m["name"] for m in r.json().get("models", [])]
     except Exception:
         return []
@@ -90,17 +101,18 @@ def _list_local_models() -> list[str]:
 _avail_cache: dict[str, tuple[bool, float]] = {}
 _AVAIL_TTL = 30  # seconds
 
-def _local_available(model: str = LOCAL_MODEL) -> bool:
+def _local_available(model: str = LOCAL_MODEL, base_url: str = LOCAL_BASE_URL) -> bool:
+    cache_key = f"{base_url}|{model}"
     now = time.monotonic()
-    cached = _avail_cache.get(model)
+    cached = _avail_cache.get(cache_key)
     if cached and now - cached[1] < _AVAIL_TTL:
         return cached[0]
     try:
-        r = requests.get("http://localhost:11434/api/tags", timeout=2)
+        r = requests.get(_tags_url(base_url), timeout=2)
         result = any(model in m.get("name", "") for m in r.json().get("models", []))
     except Exception:
         result = False
-    _avail_cache[model] = (result, now)
+    _avail_cache[cache_key] = (result, now)
     return result
 
 
@@ -201,7 +213,8 @@ def _extract_text_tool_calls(text: str) -> list[_TulBlock]:
 
 
 def _ollama_call(system: str, messages: list, max_tokens: int = 8000,
-                 local_model: str = LOCAL_MODEL) -> _FakeResp:
+                 local_model: str = LOCAL_MODEL,
+                 base_url: str = LOCAL_BASE_URL) -> _FakeResp:
     """Call Ollama via OpenAI-compatible API; return mock Anthropic-shaped response."""
     openai_tools = [
         {"type": "function", "function": {
@@ -210,7 +223,7 @@ def _ollama_call(system: str, messages: list, max_tokens: int = 8000,
         }}
         for t in TOOL_DEFINITIONS
     ]
-    resp = _local_client.chat.completions.create(
+    resp = _get_local_client(base_url).chat.completions.create(
         model=local_model,
         messages=_messages_for_ollama(system, messages),
         tools=openai_tools,
@@ -1720,7 +1733,8 @@ CATEGORIES = [
 
 def classify_challenge(description: str, files: list[str],
                        local_model: str = LOCAL_MODEL,
-                       fallback_model: str = FALLBACK_MODEL) -> dict:
+                       fallback_model: str = FALLBACK_MODEL,
+                       base_url: str = LOCAL_BASE_URL) -> dict:
     """
     Returns:
       {
@@ -1770,9 +1784,9 @@ Files: {files_str}
 Return only the JSON object."""
 
     # Try local model first
-    if local_model and _local_available(local_model):
+    if local_model and _local_available(local_model, base_url):
         try:
-            resp = _local_client.chat.completions.create(
+            resp = _get_local_client(base_url).chat.completions.create(
                 model=local_model,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=512,
@@ -1929,6 +1943,7 @@ def run_specialist(
     local_iterations: int = LOCAL_ITERATIONS,
     stuck_threshold: int = STUCK_THRESHOLD,
     pre_analysis: str = "",
+    base_url: str = LOCAL_BASE_URL,
 ) -> Iterator[Event]:
     """Runs a specialist agent with tool use. Yields Events."""
 
@@ -1952,7 +1967,7 @@ def run_specialist(
     total_input_tokens = 0
     total_output_tokens = 0
     hit_limit = False
-    local_ok  = bool(local_model) and _local_available(local_model)
+    local_ok  = bool(local_model) and _local_available(local_model, base_url)
     escalated = False
     stuck_count = 0
     last_tool_sig: str | None = None   # fingerprint of last tool call for repeat detection
@@ -1991,7 +2006,7 @@ def run_specialist(
         if use_local:
             try:
                 response = _ollama_call(system, _trim_messages(messages), max_tokens=4000,
-                                        local_model=local_model)
+                                        local_model=local_model, base_url=base_url)
                 yield Event("status", f"[local {local_model}] iter {iteration + 1}", agent=category)
             except Exception as e:
                 yield Event("status", f"Local model error ({e}) — switching to Claude", agent=category)
@@ -2080,9 +2095,16 @@ def run_specialist(
                 stuck_count = 0
 
         if tool_results:
-            idle_after_answer = 0  # reset: model is still doing work
             messages.append({"role": "assistant", "content": _blocks_to_dicts(response.content)})
             messages.append({"role": "user", "content": tool_results})
+            # If all results were submit_answer / write_note, we're done — stop immediately.
+            all_done = answers_submitted > 0 and all(
+                tr.get("content") in ("Answer recorded.", "Note saved.")
+                for tr in tool_results if isinstance(tr, dict)
+            )
+            if all_done:
+                break
+            idle_after_answer = 0  # reset: model is still doing real work
         elif use_local:
             # Local model made no tool calls.
             # Require 2 consecutive idle iters after any answer before stopping —
@@ -2122,6 +2144,7 @@ def run_parallel_challenges(
     fallback_model: str = FALLBACK_MODEL,
     local_iterations: int = LOCAL_ITERATIONS,
     stuck_threshold: int = STUCK_THRESHOLD,
+    base_url: str = LOCAL_BASE_URL,
 ) -> Iterator[Event]:
     """
     Sets up per-agent workspaces, runs specialists (in parallel if >1 category),
@@ -2152,7 +2175,7 @@ def run_parallel_challenges(
 
     _kw = dict(local_model=local_model, fallback_model=fallback_model,
                local_iterations=local_iterations, stuck_threshold=stuck_threshold,
-               pre_analysis=pre_analysis)
+               pre_analysis=pre_analysis, base_url=base_url)
 
     # Auto-solve: pre-analysis already decoded the answer — skip specialist entirely
     if auto_solve:
@@ -2222,6 +2245,7 @@ def run_chat_turn(
     local_model: str = LOCAL_MODEL,
     local_iterations: int = LOCAL_ITERATIONS,
     stuck_threshold: int = STUCK_THRESHOLD,
+    base_url: str = LOCAL_BASE_URL,
 ) -> Iterator[Event]:
     """Continue a solve conversation with a user follow-up message. Yields Events."""
     system = SYSTEM_PROMPTS.get(category, SYSTEM_PROMPTS["general"])
@@ -2233,7 +2257,7 @@ def run_chat_turn(
 
     total_input_tokens = 0
     total_output_tokens = 0
-    local_ok  = bool(local_model) and _local_available(local_model)
+    local_ok  = bool(local_model) and _local_available(local_model, base_url)
     escalated = False
     stuck_count = 0
     last_tool_sig: str | None = None
@@ -2252,7 +2276,7 @@ def run_chat_turn(
 
         if use_local:
             try:
-                response = _ollama_call(system, _trim_messages(msgs), max_tokens=4000, local_model=local_model)
+                response = _ollama_call(system, _trim_messages(msgs), max_tokens=4000, local_model=local_model, base_url=base_url)
                 yield Event("status", f"[local {local_model}] chat iter {iteration + 1}", agent=category)
             except Exception as e:
                 yield Event("status", f"Local model error ({e}) — switching to Claude", agent=category)
@@ -2379,6 +2403,7 @@ def run_reviewer(
     fallback_model: str = FALLBACK_MODEL,
     local_model: str = LOCAL_MODEL,
     pre_analysis: str = "",
+    base_url: str = LOCAL_BASE_URL,
 ) -> Iterator[Event]:
     """Run a reviewer agent over a completed solve. Yields Events."""
 
@@ -2426,7 +2451,7 @@ def run_reviewer(
     messages: list = [{"role": "user", "content": prompt}]
     total_input_tokens  = 0
     total_output_tokens = 0
-    local_ok  = bool(local_model) and _local_available(local_model)
+    local_ok  = bool(local_model) and _local_available(local_model, base_url)
     escalated = False
     stuck_count = 0
     last_tool_sig: str | None = None
@@ -2445,7 +2470,7 @@ def run_reviewer(
         if use_local:
             try:
                 response = _ollama_call(REVIEWER_SYSTEM, _trim_messages(messages), max_tokens=4000,
-                                        local_model=local_model)
+                                        local_model=local_model, base_url=base_url)
                 yield Event("status", f"[local {local_model}] review iter {iteration + 1}",
                             agent="reviewer")
             except Exception as e:
