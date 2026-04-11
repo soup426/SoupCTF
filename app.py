@@ -1068,7 +1068,8 @@ with st.sidebar:
                     )
                 if s.get("description"):
                     if st.button("Re-run", key=f"rerun_{s_idx}_{ts}", use_container_width=True):
-                        st.session_state["challenge_desc"] = s["description"]
+                        st.session_state["challenge_desc"]     = s["description"]
+                        st.session_state["challenge_question"] = ""
                         st.session_state._solve = None
                         st.rerun()
 
@@ -1092,10 +1093,23 @@ with tab_single:
     with left:
         st.markdown("### Challenge")
         description = st.text_area(
-            "desc", height=180, label_visibility="collapsed",
-            placeholder="Paste the challenge description here…",
+            "Description",
+            height=140,
+            placeholder="Paste the challenge description, story, or context here…",
             key="challenge_desc",
         )
+        question = st.text_area(
+            "Question",
+            height=80,
+            placeholder="What specifically are you trying to find? (optional)",
+            key="challenge_question",
+        )
+
+        # Combine into full prompt sent to the agent
+        if question.strip():
+            full_description = f"{description.strip()}\n\nQuestion: {question.strip()}"
+        else:
+            full_description = description.strip()
 
         uploaded_files = st.file_uploader(
             "files", accept_multiple_files=True, label_visibility="collapsed",
@@ -1147,7 +1161,7 @@ with tab_single:
             else:
                 mc = st.session_state.model_config
                 classification = classify_challenge(
-                    description, list(file_data.keys()),
+                    full_description, list(file_data.keys()),
                     local_model=mc["local_model"] or "",
                     fallback_model=mc["fallback_model"],
                     base_url=mc.get("base_url", LOCAL_BASE_URL),
@@ -1166,7 +1180,7 @@ with tab_single:
             mc = st.session_state.model_config
 
             def _bg_run(
-                _desc=description, _fd=file_data, _cls=classification,
+                _desc=full_description, _fd=file_data, _cls=classification,
                 _wl=wordlist_ctx, _q=q, _cancel=cancel, _sid=solve_id,
                 _mc=mc,
             ):
@@ -1203,7 +1217,7 @@ with tab_single:
 
             st.session_state._solve = {
                 "id":                  solve_id,
-                "description":         description,
+                "description":         full_description,
                 "orig_files":          list(file_data.keys()),
                 "queue":               q,
                 "cancel":              cancel,
