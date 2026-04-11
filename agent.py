@@ -551,19 +551,34 @@ def execute_tool(name: str, params: dict, workspace: Path) -> str:
 
         elif name == "python":
             code = params["code"]
-            # Local models sometimes emit literal \n instead of real newlines in JSON args.
-            # Only unescape when there are no real newlines — avoids mangling intentional \n in strings.
+            # Strip markdown code fences (model sometimes wraps output in ```python ... ```)
+            code = re.sub(r'^```[a-z0-9]*\s*', '', code.strip(), flags=re.MULTILINE)
+            code = re.sub(r'```\s*$', '', code.strip(), flags=re.MULTILINE).strip()
+            # Unescape literal \n/\t only when there are no real newlines (qwen JSON quirk)
             if "\n" not in code and r"\n" in code:
                 code = code.replace(r"\n", "\n").replace(r"\t", "\t")
+            # Write to a temp file — better tracebacks with real line numbers,
+            # and avoids any -c quoting edge cases with complex string literals.
+            script = workspace / "_agent_script.py"
+            script.write_text(code, encoding="utf-8")
             result = subprocess.run(
-                ["python3", "-c", code],
+                ["python3", str(script)],
                 capture_output=True, text=True, timeout=60, cwd=workspace
             )
             out = result.stdout + result.stderr
             if not out:
                 out = "(no output)"
             elif result.returncode != 0:
-                out = f"Error (exit {result.returncode}):\n{out}"
+                # Include the failing line for easier debugging
+                lines = code.splitlines()
+                tb = result.stderr or ""
+                line_hint = ""
+                m = re.search(r'line (\d+)', tb)
+                if m:
+                    ln = int(m.group(1)) - 1
+                    if 0 <= ln < len(lines):
+                        line_hint = f"\n  → line {ln+1}: {lines[ln].strip()}"
+                out = f"Error (exit {result.returncode}){line_hint}:\n{tb}"
             return _trunc(out)
 
         elif name == "read_file":
