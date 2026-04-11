@@ -19,7 +19,7 @@ from openai import OpenAI as _OpenAI
 from dataclasses import dataclass as _dc, field as _field
 
 client = anthropic.Anthropic()
-MAX_OUTPUT_CHARS = 6000
+MAX_OUTPUT_CHARS = 12000
 
 # Claude model options (newest/most capable first)
 CLAUDE_MODELS = [
@@ -34,7 +34,7 @@ MODEL = FALLBACK_MODEL  # kept for backward compat
 LOCAL_MODEL          = "qwen2.5:14b"
 LOCAL_BASE_URL       = "http://localhost:11434/v1"
 LOCAL_ITERATIONS     = 20   # default: try local for ALL iterations (Claude is last resort)
-STUCK_THRESHOLD      = 3    # consecutive no-progress iters before escalating to Claude
+STUCK_THRESHOLD      = 5    # consecutive no-progress iters before escalating to Claude
 CONFIDENCE_THRESHOLD = 0.6
 
 _local_client = _OpenAI(base_url=LOCAL_BASE_URL, api_key="ollama")
@@ -499,6 +499,39 @@ TOOL_DEFINITIONS = [
         }
     }
 ]
+
+
+# ---------------------------------------------------------------------------
+# Tool subsets per category (reduces tokens sent to Claude each call)
+# ---------------------------------------------------------------------------
+
+_CORE_TOOLS = ["shell", "python", "read_file", "write_file", "write_note", "submit_answer"]
+
+TOOLS_BY_CATEGORY: dict[str, list[str]] = {
+    "crypto":            _CORE_TOOLS,
+    "forensics":         _CORE_TOOLS + ["decode_barcode", "analyze_audio", "ocr"],
+    "web":               _CORE_TOOLS + ["web_request"],
+    "password_cracking": _CORE_TOOLS + ["hash_lookup"],
+    "log_analysis":      _CORE_TOOLS,
+    "network":           _CORE_TOOLS,
+    "osint":             _CORE_TOOLS + ["web_request"],
+    "general":           [t["name"] for t in TOOL_DEFINITIONS],  # all tools
+}
+
+
+def _get_tools_for_category(category: str) -> list:
+    """Return the tool definitions relevant to a given category."""
+    names = TOOLS_BY_CATEGORY.get(category, [t["name"] for t in TOOL_DEFINITIONS])
+    return [t for t in TOOL_DEFINITIONS if t["name"] in names]
+
+
+def _with_cache_control(tools: list) -> list:
+    """Return a copy of the tools list with cache_control on the last entry."""
+    if not tools:
+        return tools
+    out = list(tools)
+    out[-1] = {**out[-1], "cache_control": {"type": "ephemeral"}}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1445,12 +1478,17 @@ def _stream_claude(
     if any(model.startswith(m) for m in _THINKING_MODELS):
         extra["thinking"] = {"type": "adaptive"}
 
+    # Prompt caching: mark system prompt and last tool definition as cache breakpoints.
+    # Cached tokens cost ~10% of normal input tokens on subsequent calls.
+    cached_system = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+    cached_tools = _with_cache_control(tools)
+
     with client.messages.stream(
         model=model,
         max_tokens=max_tokens,
-        system=system,
+        system=cached_system,
         messages=messages,
-        tools=tools,
+        tools=cached_tools,
         **extra,
     ) as stream:
         for raw in stream:
@@ -1773,10 +1811,12 @@ Return only the JSON object."""
         except Exception:
             pass
 
-    # Fallback to Claude
+    # Fallback to Claude — use Sonnet (cheaper) for classification; cache the system prompt
+    _classify_system = [{"type": "text", "text": "You are a CTF challenge classifier. Return only valid JSON.", "cache_control": {"type": "ephemeral"}}]
     response = client.messages.create(
-        model=fallback_model,
+        model="claude-sonnet-4-6",
         max_tokens=512,
+        system=_classify_system,
         messages=[{"role": "user", "content": prompt}]
     )
 
@@ -1969,7 +2009,7 @@ def run_specialist(
 
         if use_local:
             try:
-                response = _ollama_call(system, messages, max_tokens=8000,
+                response = _ollama_call(system, _trim_messages(messages), max_tokens=8000,
                                         local_model=local_model)
                 yield Event("status", f"[local {local_model}] iter {iteration + 1}", agent=category)
             except Exception as e:
@@ -2000,7 +2040,7 @@ def run_specialist(
             if local_ok and not escalated:
                 escalated = True
             response = yield from _stream_claude(
-                system, _trim_messages(messages), TOOL_DEFINITIONS,
+                system, _trim_messages(messages), _get_tools_for_category(category),
                 fallback_model, 16000, category,
             )
             if response.usage:
@@ -2192,6 +2232,7 @@ def run_chat_turn(
     fallback_model: str = FALLBACK_MODEL,
     local_model: str = LOCAL_MODEL,
     local_iterations: int = LOCAL_ITERATIONS,
+    stuck_threshold: int = STUCK_THRESHOLD,
 ) -> Iterator[Event]:
     """Continue a solve conversation with a user follow-up message. Yields Events."""
     system = SYSTEM_PROMPTS.get(category, SYSTEM_PROMPTS["general"])
@@ -2221,7 +2262,7 @@ def run_chat_turn(
 
         if use_local:
             try:
-                response = _ollama_call(system, msgs, max_tokens=8000, local_model=local_model)
+                response = _ollama_call(system, _trim_messages(msgs), max_tokens=8000, local_model=local_model)
                 yield Event("status", f"[local {local_model}] chat iter {iteration + 1}", agent=category)
             except Exception as e:
                 yield Event("status", f"Local model error ({e}) — switching to Claude", agent=category)
@@ -2278,7 +2319,7 @@ def run_chat_turn(
             is_stuck = not tool_called or (real_tool_count > 0 and error_count == real_tool_count)
             if is_stuck:
                 stuck_count += 1
-                if stuck_count >= 3:
+                if stuck_count >= stuck_threshold:
                     yield Event("status", "Local model stuck — escalating to Claude", agent=category)
                     escalated = True
                     stuck_count = 0
@@ -2286,7 +2327,7 @@ def run_chat_turn(
                 stuck_count = 0
         else:
             response = yield from _stream_claude(
-                system, _trim_messages(msgs), TOOL_DEFINITIONS,
+                system, _trim_messages(msgs), _get_tools_for_category(category),
                 fallback_model, 16000, category,
             )
             if response.usage:
@@ -2402,7 +2443,7 @@ def run_reviewer(
 
         if use_local:
             try:
-                response = _ollama_call(REVIEWER_SYSTEM, messages, max_tokens=4000,
+                response = _ollama_call(REVIEWER_SYSTEM, _trim_messages(messages), max_tokens=4000,
                                         local_model=local_model)
                 yield Event("status", f"[local {local_model}] review iter {iteration + 1}",
                             agent="reviewer")
@@ -2466,7 +2507,7 @@ def run_reviewer(
             is_stuck = not tool_called or (real_tool_count > 0 and error_count == real_tool_count)
             if is_stuck:
                 stuck_count += 1
-                if stuck_count >= 3:
+                if stuck_count >= STUCK_THRESHOLD:
                     yield Event("status", "Local reviewer stuck — escalating to Claude", agent="reviewer")
                     escalated = True
                     stuck_count = 0
