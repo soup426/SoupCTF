@@ -2036,7 +2036,7 @@ def run_specialist(
 
         if use_local:
             try:
-                response = _ollama_call(system, _trim_messages(messages), max_tokens=4000,
+                response = _ollama_call(system, _trim_messages(messages, char_budget=10_000), max_tokens=1500,
                                         local_model=local_model, base_url=base_url,
                                         tools=_get_tools_for_category(category))
                 yield Event("status", f"[local {local_model}] iter {iteration + 1}", agent=category)
@@ -2308,7 +2308,7 @@ def run_chat_turn(
 
         if use_local:
             try:
-                response = _ollama_call(system, _trim_messages(msgs), max_tokens=4000,
+                response = _ollama_call(system, _trim_messages(msgs, char_budget=10_000), max_tokens=1500,
                                         local_model=local_model, base_url=base_url,
                                         tools=_get_tools_for_category(category))
                 yield Event("status", f"[local {local_model}] chat iter {iteration + 1}", agent=category)
@@ -2503,7 +2503,7 @@ def run_reviewer(
 
         if use_local:
             try:
-                response = _ollama_call(REVIEWER_SYSTEM, _trim_messages(messages), max_tokens=4000,
+                response = _ollama_call(REVIEWER_SYSTEM, _trim_messages(messages, char_budget=10_000), max_tokens=1500,
                                         local_model=local_model, base_url=base_url,
                                         tools=TOOL_DEFINITIONS)
                 yield Event("status", f"[local {local_model}] review iter {iteration + 1}",
