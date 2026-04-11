@@ -15,7 +15,9 @@ import streamlit as st
 
 from agent import (
     classify_challenge, run_parallel_challenges, run_chat_turn,
-    run_reviewer, Event, CATEGORIES, LOCAL_MODEL,
+    run_reviewer, Event, CATEGORIES,
+    LOCAL_MODEL, FALLBACK_MODEL, CLAUDE_MODELS, LOCAL_ITERATIONS, STUCK_THRESHOLD,
+    _list_local_models,
 )
 from history import save_session, load_sessions, clear_history
 from tools_check import check_tools, tool_summary
@@ -59,7 +61,12 @@ p, label, .stMarkdown { color: #c9d1d9; }
     padding: 10px 14px;
     margin: 6px 0;
 }
+.answer-card.suspicious {
+    background: #2a1f00;
+    border-color: #9e6a03;
+}
 .answer-index { font-size: .7rem; color: #3fb950; font-family: monospace; margin-bottom: 2px; }
+.answer-index.suspicious { color: #e3b341; }
 .answer-value {
     font-family: 'Courier New', monospace;
     font-size: 1.25rem;
@@ -67,7 +74,9 @@ p, label, .stMarkdown { color: #c9d1d9; }
     font-weight: 700;
     word-break: break-all;
 }
+.answer-value.suspicious { color: #e3b341; }
 .answer-expl { font-size: .75rem; color: #7ee787; margin-top: 3px; }
+.answer-expl.suspicious { color: #b08800; }
 
 /* Category badge */
 .cat-badge {
@@ -210,6 +219,15 @@ def render_event(container, event: Event):
         )
     elif event.type == "status":
         container.markdown(f'<p class="status-line">{event.content}</p>', unsafe_allow_html=True)
+    elif event.type == "analysis":
+        container.markdown(
+            '<div style="background:#0d2137;border:1px solid #1f6feb;border-radius:6px;'
+            'padding:8px 12px;margin:4px 0;font-family:monospace;font-size:.8rem;'
+            'color:#79c0ff;white-space:pre-wrap">'
+            '<span style="color:#58a6ff;font-weight:700">PRE-ANALYSIS</span><br>'
+            + event.content + '</div>',
+            unsafe_allow_html=True,
+        )
     elif event.type == "tool_call" and tool == "shell":
         cmd = inp.get("command", event.content)
         container.markdown(f'<p class="cmd-line">$ {cmd}</p>', unsafe_allow_html=True)
@@ -287,12 +305,17 @@ def render_answers(answers: list[dict], slot=None):
         return
     html = f'<p style="font-size:.72rem;color:#3fb950;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin:8px 0 4px">Answers — {len(answers)}</p>'
     for i, a in enumerate(answers):
-        fmt = _detect_flag_fmt(a["answer"])
-        fmt_span = f'<span style="font-size:.65rem;color:#e3b341;font-family:monospace;margin-left:6px">{fmt}</span>' if fmt else ""
-        expl = f'<p class="answer-expl">{a["explanation"]}</p>' if a.get("explanation") else ""
-        html += (f'<div class="answer-card">'
-                 f'<p class="answer-index">#{i+1} · {a["agent"]}{fmt_span}</p>'
-                 f'<p class="answer-value">{a["answer"]}</p>{expl}</div>')
+        susp = a.get("suspicious", False)
+        auto = a.get("auto_solved", False)
+        s    = " suspicious" if susp else ""
+        fmt  = _detect_flag_fmt(a["answer"])
+        fmt_span  = f'<span style="font-size:.65rem;color:#e3b341;font-family:monospace;margin-left:6px">{fmt}</span>' if fmt else ""
+        warn_span = '<span style="font-size:.65rem;color:#e3b341;margin-left:6px">⚠ verify</span>' if susp else ""
+        auto_span = '<span style="font-size:.65rem;color:#58a6ff;margin-left:6px">⚡ auto</span>' if auto else ""
+        expl = f'<p class="answer-expl{s}">{a["explanation"]}</p>' if a.get("explanation") else ""
+        html += (f'<div class="answer-card{s}">'
+                 f'<p class="answer-index{s}">#{i+1} · {a["agent"]}{fmt_span}{warn_span}{auto_span}</p>'
+                 f'<p class="answer-value{s}">{a["answer"]}</p>{expl}</div>')
     if slot:
         slot.markdown(html, unsafe_allow_html=True)
     else:
@@ -312,6 +335,13 @@ def run_solve_ui(
 ) -> tuple[list[dict], list[str]]:
     import time as _time
 
+    def _rerun():
+        """Rerun at fragment scope when possible; fall back to full app rerun."""
+        try:
+            st.rerun(scope="fragment")
+        except Exception:
+            st.rerun()
+
     # ── Async mode ───────────────────────────────────────────────────────────
     if solve_state is not None:
         s = solve_state
@@ -326,7 +356,7 @@ def run_solve_ui(
             while True:
                 try:
                     event = sq.get_nowait()
-                except Exception:
+                except queue.Empty:
                     break
                 if event is None:
                     s["done"] = True
@@ -343,7 +373,11 @@ def run_solve_ui(
                     if not any(a["answer"] == event.content for a in answers):
                         answers.append({"answer": event.content,
                                         "explanation": event.meta.get("explanation", ""),
-                                        "agent": event.agent})
+                                        "agent": event.agent,
+                                        "suspicious": event.meta.get("suspicious", False),
+                                        "auto_solved": event.meta.get("auto_solved", False)})
+                elif event.type == "analysis":
+                    s["pre_analysis"] = event.meta.get("report", "")
                 elif event.type == "note":
                     notes.append({"note": event.content, "agent": event.agent})
                 elif event.type == "done":
@@ -359,7 +393,7 @@ def run_solve_ui(
             while True:
                 try:
                     event = rq.get_nowait()
-                except Exception:
+                except queue.Empty:
                     break
                 if event is None:
                     s["reviewer_active"] = False
@@ -369,7 +403,9 @@ def run_solve_ui(
                     if not any(a["answer"] == event.content for a in answers):
                         answers.append({"answer": event.content,
                                         "explanation": event.meta.get("explanation", ""),
-                                        "agent": event.agent})
+                                        "agent": event.agent,
+                                        "suspicious": event.meta.get("suspicious", False),
+                                        "auto_solved": event.meta.get("auto_solved", False)})
                 elif event.type == "note":
                     notes.append({"note": event.content, "agent": event.agent})
                 elif event.type == "done":
@@ -383,7 +419,7 @@ def run_solve_ui(
             while True:
                 try:
                     event = cq.get_nowait()
-                except Exception:
+                except queue.Empty:
                     break
                 if event is None:
                     s["chat_active"] = False
@@ -402,7 +438,9 @@ def run_solve_ui(
                     if not any(a["answer"] == event.content for a in answers):
                         answers.append({"answer": event.content,
                                         "explanation": event.meta.get("explanation", ""),
-                                        "agent": event.agent})
+                                        "agent": event.agent,
+                                        "suspicious": event.meta.get("suspicious", False),
+                                        "auto_solved": event.meta.get("auto_solved", False)})
                 elif event.type == "note":
                     notes.append({"note": event.content, "agent": event.agent})
                 elif event.type == "done":
@@ -432,10 +470,18 @@ def run_solve_ui(
                 s["cancel"].set()
 
         # Per-agent status
+        _mc_disp = s.get("model_config", st.session_state.model_config)
+        _max_iters = 20  # run_specialist always caps at 20 total
         agent_status: dict[str, str] = {}
         for event in s["events"]:
             if event.type == "progress":
-                agent_status[event.agent] = f'iter {event.meta.get("iteration","?")} / 20'
+                agent_status[event.agent] = f'iter {event.meta.get("iteration","?")} / {_max_iters}'
+            elif event.type == "status" and event.agent in categories:
+                # Show local vs Claude indicator alongside iteration
+                lbl = "local" if "[local" in event.content else "claude"
+                existing = agent_status.get(event.agent, "")
+                if existing and "iter" in existing:
+                    agent_status[event.agent] = existing.split(" ·")[0] + f" · {lbl}"
             elif event.type in ("done", "cancelled"):
                 agent_status[event.agent] = "done" if event.type == "done" else "stopped"
 
@@ -525,9 +571,14 @@ def run_solve_ui(
                     _ch=s["description"], _cats=list(categories),
                     _ws=ws_path, _evts=list(s["events"]), _ans=list(answers),
                     _q=rev_q, _cancel=rev_cancel,
+                    _mc=s.get("model_config", st.session_state.model_config),
+                    _pa=s.get("pre_analysis", ""),
                 ):
                     try:
-                        for ev in run_reviewer(_ch, _cats, _ws, _evts, _ans, _cancel):
+                        for ev in run_reviewer(_ch, _cats, _ws, _evts, _ans, _cancel,
+                                               fallback_model=_mc["fallback_model"],
+                                               local_model=_mc["local_model"],
+                                               pre_analysis=_pa):
                             _q.put(ev)
                     except Exception as exc:
                         _q.put(Event("error", str(exc), agent="reviewer"))
@@ -535,7 +586,7 @@ def run_solve_ui(
                         _q.put(None)
 
                 threading.Thread(target=_rev_run, daemon=True).start()
-                st.rerun()
+                _rerun()
 
         # Files tab
         if files_tab and has_workspace:
@@ -573,6 +624,17 @@ def run_solve_ui(
             st.divider()
             st.markdown("#### Follow-up")
 
+            # Agent selector — only shown when multiple specialists ran
+            if len(categories) > 1:
+                chat_cat = st.selectbox(
+                    "Chat with agent",
+                    options=categories,
+                    format_func=lambda c: c.replace("_", " ").title(),
+                    key=f"chat_agent_{s['id']}",
+                )
+            else:
+                chat_cat = categories[0]
+
             for msg in s.get("chat_display", []):
                 with st.chat_message(msg["role"]):
                     st.markdown(msg["content"])
@@ -597,10 +659,12 @@ def run_solve_ui(
                 if user_msg:
                     s["chat_display"].append({"role": "user", "content": user_msg})
                     s["chat_events"] = []
-                    cat         = categories[0]
+                    cat         = chat_cat
                     msgs        = s["agent_messages"].get(cat, [])
                     last_resp   = s["agent_last_response"].get(cat, [])
-                    ws_path     = (Path(s["workspace_path"]) if s.get("workspace_path")
+                    ws_path     = (Path(s["workspace_path"]) / cat
+                                   if s.get("workspace_path") and len(categories) > 1
+                                   else Path(s["workspace_path"]) if s.get("workspace_path")
                                    else Path(tempfile.mkdtemp()))
                     chat_cancel = threading.Event()
                     chat_q      = queue.Queue()
@@ -612,9 +676,13 @@ def run_solve_ui(
                     def _chat_run(
                         _cat=cat, _msgs=msgs, _lr=last_resp, _msg=user_msg,
                         _ws=ws_path, _q=chat_q, _cancel=chat_cancel,
+                        _mc=s.get("model_config", st.session_state.model_config),
                     ):
                         try:
-                            for ev in run_chat_turn(_cat, _msgs, _lr, _msg, _ws, _cancel):
+                            for ev in run_chat_turn(_cat, _msgs, _lr, _msg, _ws, _cancel,
+                                                    fallback_model=_mc["fallback_model"],
+                                                    local_model=_mc["local_model"],
+                                                    local_iterations=_mc["local_iterations"]):
                                 _q.put(ev)
                         except Exception as exc:
                             _q.put(Event("error", str(exc), agent=_cat))
@@ -622,7 +690,7 @@ def run_solve_ui(
                             _q.put(None)
 
                     threading.Thread(target=_chat_run, daemon=True).start()
-                    st.rerun()
+                    _rerun()
 
         # Auto-poll
         still_running = (
@@ -632,7 +700,7 @@ def run_solve_ui(
         )
         if still_running:
             _time.sleep(0.15)
-            st.rerun()
+            _rerun()
 
         return answers, categories
 
@@ -706,7 +774,14 @@ def run_solve_ui(
         total_input_tokens  = 0
         total_output_tokens = 0
 
-        for event in run_parallel_challenges(description, workspace, classification, wordlist_ctx):
+        _mc = st.session_state.model_config
+        for event in run_parallel_challenges(
+            description, workspace, classification, wordlist_ctx,
+            local_model=_mc["local_model"] or "",
+            fallback_model=_mc["fallback_model"],
+            local_iterations=_mc["local_iterations"],
+            stuck_threshold=_mc["stuck_threshold"],
+        ):
             if event.agent in status_slots:
                 c = AGENT_COLORS.get(event.agent, "#8b949e")
                 if event.type == "progress":
@@ -732,6 +807,7 @@ def run_solve_ui(
                         "answer":      event.content,
                         "explanation": event.meta.get("explanation", ""),
                         "agent":       event.agent,
+                        "suspicious":  event.meta.get("suspicious", False),
                     })
                     render_answers(answers, slot=answers_slot)
                 continue
@@ -778,6 +854,21 @@ def run_solve_ui(
 
 
 # ---------------------------------------------------------------------------
+# Activity panel fragment — isolates polling reruns from the rest of the page
+# ---------------------------------------------------------------------------
+
+@st.fragment
+def _activity_panel():
+    s = st.session_state._solve
+    if s:
+        answers, _ = run_solve_ui(s["description"], {}, solve_state=s)
+        if s["done"] and not answers:
+            st.warning("No answers submitted. Try adding a hint, forcing a different category, or solving manually.")
+    else:
+        st.caption("Enter a challenge description and click Solve.")
+
+
+# ---------------------------------------------------------------------------
 # Session state
 # ---------------------------------------------------------------------------
 
@@ -785,6 +876,13 @@ if "batch_queue" not in st.session_state:
     st.session_state.batch_queue = []
 if "_solve" not in st.session_state:
     st.session_state._solve = None
+if "model_config" not in st.session_state:
+    st.session_state.model_config = {
+        "local_model":      LOCAL_MODEL,
+        "fallback_model":   FALLBACK_MODEL,
+        "local_iterations": LOCAL_ITERATIONS,
+        "stuck_threshold":  STUCK_THRESHOLD,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -811,6 +909,45 @@ with st.sidebar:
                     f'<span class="{cls}">[{mark}] {t["name"]}{inst}</span>',
                     unsafe_allow_html=True,
                 )
+
+    # Models
+    with st.expander("Models", expanded=True):
+        _ollama_models = _list_local_models()
+        _local_opts    = ["none (Claude only)"] + _ollama_models
+        _cur_local     = st.session_state.model_config["local_model"] or "none (Claude only)"
+        _local_idx     = _local_opts.index(_cur_local) if _cur_local in _local_opts else 0
+
+        sel_local = st.selectbox(
+            "Local model (first)", _local_opts, index=_local_idx,
+            help="Ollama model used for early iterations. Set to 'none' to always use Claude.",
+        )
+        sel_claude = st.selectbox(
+            "Claude fallback (last resort)", CLAUDE_MODELS,
+            index=CLAUDE_MODELS.index(st.session_state.model_config["fallback_model"])
+                  if st.session_state.model_config["fallback_model"] in CLAUDE_MODELS else 0,
+            help="Claude model used when local model is unavailable or stuck.",
+        )
+        sel_iters = st.slider(
+            "Local iterations", 0, 20,
+            value=st.session_state.model_config["local_iterations"],
+            help="How many iterations to try locally before allowing escalation.",
+        )
+        sel_stuck = st.slider(
+            "Escalate after N stuck iters", 1, 10,
+            value=st.session_state.model_config["stuck_threshold"],
+            help="Consecutive stuck iterations before escalating to Claude.",
+        )
+        st.session_state.model_config = {
+            "local_model":      None if sel_local == "none (Claude only)" else sel_local,
+            "fallback_model":   sel_claude,
+            "local_iterations": sel_iters,
+            "stuck_threshold":  sel_stuck,
+        }
+        mc = st.session_state.model_config
+        if mc["local_model"]:
+            st.caption(f"**{mc['local_model']}** → stuck ×{mc['stuck_threshold']} → **{mc['fallback_model']}**")
+        else:
+            st.caption(f"Claude only: **{mc['fallback_model']}**")
 
     # Wordlists
     with st.expander("Wordlists", expanded=False):
@@ -942,7 +1079,12 @@ with tab_single:
                     "first_steps": [],
                 }
             else:
-                classification = classify_challenge(description, list(file_data.keys()))
+                mc = st.session_state.model_config
+                classification = classify_challenge(
+                    description, list(file_data.keys()),
+                    local_model=mc["local_model"] or "",
+                    fallback_model=mc["fallback_model"],
+                )
 
             if hint:
                 classification = {**classification,
@@ -954,10 +1096,12 @@ with tab_single:
             solve_id     = str(uuid.uuid4())[:8]
             cancel       = threading.Event()
             q: queue.Queue = queue.Queue()
+            mc = st.session_state.model_config
 
             def _bg_run(
                 _desc=description, _fd=file_data, _cls=classification,
                 _wl=wordlist_ctx, _q=q, _cancel=cancel, _sid=solve_id,
+                _mc=mc,
             ):
                 import shutil as _shutil
                 try:
@@ -965,7 +1109,13 @@ with tab_single:
                         workspace = Path(tmp)
                         for name, data in _fd.items():
                             (workspace / name).write_bytes(data)
-                        for event in run_parallel_challenges(_desc, workspace, _cls, _wl, _cancel):
+                        for event in run_parallel_challenges(
+                            _desc, workspace, _cls, _wl, _cancel,
+                            local_model=_mc["local_model"] or "",
+                            fallback_model=_mc["fallback_model"],
+                            local_iterations=_mc["local_iterations"],
+                            stuck_threshold=_mc["stuck_threshold"],
+                        ):
                             _q.put(event)
                         ws_dest = Path.home() / ".ctf-agent" / "workspaces" / _sid
                         ws_dest.mkdir(parents=True, exist_ok=True)
@@ -1013,16 +1163,12 @@ with tab_single:
                 "chat_done":           True,
                 "chat_queue":          None,
                 "chat_cancel":         None,
+                "model_config":        mc,
+                "pre_analysis":        "",
             }
             st.rerun()
 
-        s = st.session_state._solve
-        if s:
-            answers, _ = run_solve_ui(s["description"], {}, solve_state=s)
-            if s["done"] and not answers:
-                st.warning("No answers submitted. Try adding a hint, forcing a different category, or solving manually.")
-        else:
-            st.caption("Enter a challenge description and click Solve.")
+        _activity_panel()
 
 
 # ===========================================================================

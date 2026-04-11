@@ -24,11 +24,11 @@ def save_session(
 ) -> str:
     _ensure()
     session_id = str(uuid.uuid4())[:8]
-    summary = " ".join(text_events)[:600] if text_events else ""
+    summary = " ".join(text_events)[:2000] if text_events else ""
     session = {
         "id": session_id,
         "timestamp": datetime.now().isoformat(),
-        "description": description[:300],
+        "description": description[:2000],
         "files": files,
         "categories": categories,
         "answers": answers,

@@ -2,6 +2,7 @@
 Wordlist management — stores .txt wordlists in project_root/wordlists/
 """
 
+import json
 from pathlib import Path
 
 WORDLIST_DIR = Path(__file__).parent / "wordlists"
@@ -12,13 +13,49 @@ def ensure_dir():
     WORDLIST_DIR.mkdir(exist_ok=True)
 
 
+def _meta_path(wl: Path) -> Path:
+    return wl.with_suffix(".meta.json")
+
+
+def _cached_line_count(wl: Path) -> int | None:
+    """Return cached line count if the file hasn't changed, else None."""
+    meta = _meta_path(wl)
+    if not meta.exists():
+        return None
+    try:
+        data = json.loads(meta.read_text())
+        if data.get("mtime") == wl.stat().st_mtime:
+            return int(data["lines"])
+    except Exception:
+        pass
+    return None
+
+
+def _save_line_count(wl: Path, lines: int) -> None:
+    try:
+        _meta_path(wl).write_text(json.dumps({"mtime": wl.stat().st_mtime, "lines": lines}))
+    except Exception:
+        pass
+
+
+def _count_lines(wl: Path) -> int:
+    count = 0
+    with wl.open("rb") as fh:
+        while chunk := fh.read(1 << 20):
+            count += chunk.count(b"\n")
+    return count
+
+
 def list_wordlists() -> list[dict]:
     ensure_dir()
     result = []
     for wl in sorted(WORDLIST_DIR.glob("*.txt")):
         try:
             size = wl.stat().st_size
-            lines = sum(1 for _ in wl.open("rb"))
+            lines = _cached_line_count(wl)
+            if lines is None:
+                lines = _count_lines(wl)
+                _save_line_count(wl, lines)
             result.append({
                 "name": wl.name,
                 "path": str(wl.resolve()),
