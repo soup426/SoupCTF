@@ -351,6 +351,7 @@ def run_solve_ui(
         notes          = s["notes"]
 
         # Drain solve queue
+        _was_done = s["done"]
         if not s["done"]:
             sq = s["queue"]
             while True:
@@ -701,6 +702,9 @@ def run_solve_ui(
         if still_running:
             _time.sleep(0.15)
             _rerun()
+        elif not _was_done and s["done"]:
+            # Solve just completed — full page rerun so the Solve button re-enables
+            st.rerun()
 
         return answers, categories
 

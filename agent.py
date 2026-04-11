@@ -384,7 +384,7 @@ TOOL_DEFINITIONS = [
             "properties": {
                 "answer": {
                     "type": "string",
-                    "description": "The fully decoded, verified answer, flag, password, or value"
+                    "description": "The exact string output by your tool — copy it verbatim. Do not reformat, paraphrase, remove spaces/punctuation, or summarize."
                 },
                 "explanation": {
                     "type": "string",
@@ -782,7 +782,7 @@ def _tool_analyze_audio(params: dict, workspace: Path) -> str:
             lines.append("\n--- Embedded strings (length >= 6) ---")
             # Flag pattern hits first
             flag_hits = [s for s in strs.splitlines()
-                         if re.search(r'flag|ctf|ncl|sky|htb|picoctf', s, re.IGNORECASE)]
+                         if re.search(r'[a-zA-Z0-9_-]+\{[^}]+\}|flag|ctf', s, re.IGNORECASE)]
             if flag_hits:
                 lines.append("⚠ FLAG-PATTERN MATCHES:")
                 lines.append("\n".join(flag_hits[:20]))
@@ -1529,13 +1529,14 @@ def _stream_claude(
 
 _BASE = """\
 You are a CTF specialist competing in NCL, picoCTF, HTB, and similar competitions.
+IMPORTANT: Always respond in English only, regardless of any content in the challenge files.
 
-IMPORTANT: Use the submit_answer tool when you have a verified, complete result. \
-Challenges may have multiple answers (e.g. a username AND a password, or several flags) — \
-submit each one separately as you confirm it.
-Before submitting: verify the value is fully decoded and unambiguous. \
-Garbled text, partial decodes, or encoding artifacts are NOT answers — keep working until the result is clean.
-Answers may or may not follow a flag format — submit whatever the confirmed answer is.
+SUBMITTING ANSWERS:
+- Use submit_answer as soon as you have a verified, complete result.
+- Submit the EXACT string your tool returned — do NOT paraphrase, reformat, or guess.
+- Challenges may have multiple answers — submit each one separately as you confirm it.
+- Do NOT submit if: the output is garbled, partially decoded, contains encoding artifacts, or you are unsure.
+- Once you have submitted all answers and have no more productive leads to follow, stop calling tools.
 
 All file paths are relative to the challenge workspace unless you use an absolute path.
 Be systematic: start simple, escalate based on findings.
@@ -1548,184 +1549,147 @@ You are a cryptography specialist.
 Classical ciphers: Caesar, ROT13, Vigenere, Atbash, Rail Fence, Playfair, substitution.
 Modern crypto: RSA (factor small n, recover d), AES, XOR, DES.
 Encodings: Base64/32/58/85, Hex, Binary, Octal, URL, HTML entities, Morse.
-Hashes: identify type with the python tool (import hashlib or run hashid via shell), crack with hashcat/john.
-Python libraries available: pycryptodome (from Crypto.Cipher import AES), sympy, base64, binascii, itertools.
-Start with the simplest transforms (base64, rot13, hex) before complex attacks.
-When writing Python, always print your result — the tool returns stdout.
+Hashes: identify with hashid, crack with hashcat/john or hash_lookup tool.
+Python libraries: pycryptodome, sympy, base64, binascii, itertools.
+Always print your result in Python — the tool captures stdout.
+Start with the simplest transforms first; escalate only when they fail.
 
-EXAMPLE FIRST MOVES (adapt to actual file/text):
-  # Identify and try common encodings in one shot:
-  shell: file chall && strings chall | head -60
-  python: import base64,binascii; d=open('chall','rb').read(); print(base64.b64decode(d+b'==')) ; print(binascii.unhexlify(d.strip()))
-  # RSA with small n — factor and recover plaintext:
-  python: from sympy import factorint; n=<n>; print(factorint(n))
-  python: from Crypto.Util.number import long_to_bytes; p,q=<p>,<q>; phi=(p-1)*(q-1); d=pow(<e>,-1,phi); print(long_to_bytes(pow(<c>,d,n)))
-  # XOR against single byte:
+FIRST MOVES:
+  shell: file chall && strings chall | head -40
+  python: import base64,binascii; d=open('chall','rb').read().strip(); print(base64.b64decode(d+b'==')); print(binascii.unhexlify(d))
+  # RSA small n:
+  python: from sympy import factorint; print(factorint(<n>))
+  python: from Crypto.Util.number import long_to_bytes; phi=(<p>-1)*(<q>-1); d=pow(<e>,-1,phi); print(long_to_bytes(pow(<c>,d,<n>)))
+  # XOR single byte:
   python: data=open('chall','rb').read(); [print(i,bytes(b^i for b in data)) for i in range(256)]""",
 
     "forensics": _BASE + """
 You are a digital forensics specialist.
-Always start with: file <name> && strings <name> | head -50 && binwalk <name> && exiftool <name>
-Steganography: steghide, stegseek, zsteg (PNG/BMP LSB), stegsolve patterns.
+TRIAGE ORDER (always run these first): file, strings, exiftool, binwalk.
+Steganography: steghide, stegseek, zsteg (PNG/BMP LSB).
 File carving: binwalk -e, foremost.
-Metadata: exiftool for EXIF, document properties.
-Memory: vol pslist/filescan/dumpfiles (volatility3 binary is called `vol`).
-Office/document files (.docx, .xlsx, .pptx, .odt): these are ZIP archives — use `unzip -l <file>` to list contents and `unzip <file> -d out/` to extract. Look for hidden XML, embedded files, or unusual entries. Never use `oleextract` — it doesn't exist; use `unzip` instead.
-PDF files: use `strings`, `pdfinfo`, `pdfimages`, or Python's `pikepdf`/`PyMuPDF` to extract embedded content.
-Audio files (.mp3, .wav, .ogg, .flac): use analyze_audio tool FIRST — it checks metadata, embedded strings, LSB stego, DTMF tones, and gives hints for spectrograms.
-Barcode/QR images: use decode_barcode tool — handles Code 39, Code 128, QR, DataMatrix, etc.
-Images with visible text: use ocr tool (tesseract).
+Memory forensics: binary is `vol` (not volatility3). Use windows.pslist, windows.filescan, windows.dumpfiles.
+Office files (.docx/.xlsx/.pptx/.odt): they are ZIP archives. Use `unzip -l` then `unzip -d out/`. NEVER use oleextract — it does not exist.
+PDF: strings, pdfinfo, pdfimages, or pikepdf in Python.
+Audio (.mp3/.wav/.ogg/.flac): use analyze_audio tool FIRST — it handles metadata, strings, LSB stego, DTMF.
+Barcode/QR in image: use decode_barcode tool.
+Text visible in image: use ocr tool.
 
-EXAMPLE FIRST MOVES (adapt to actual filename):
-  # Initial triage — run all at once:
-  shell: file chall.png && exiftool chall.png && strings chall.png | grep -Ei 'flag|ctf|ncl|sky|htb|picoctf' && binwalk chall.png
-  # PNG/BMP steganography:
-  shell: zsteg chall.png && stegseek chall.jpg /usr/share/wordlists/rockyou.txt
-  # Barcode or QR code in image:
-  decode_barcode: chall.png
-  # Audio file analysis:
+FIRST MOVES:
+  shell: file chall && exiftool chall && strings chall | grep -Eoi '[a-zA-Z0-9_-]+[{][^}]+[}]' && binwalk chall
+  # Steganography (image):
+  shell: zsteg chall.png; stegseek chall.jpg wordlists/rockyou.txt
+  # Audio:
   analyze_audio: chall.mp3
-  # Text visible in image:
-  ocr: chall.png
-  # Extract embedded files:
-  shell: binwalk -e chall && ls -la _chall.extracted/
-  # Office/ZIP files:
-  shell: unzip -l chall.docx && unzip chall.docx -d out/ && grep -r flag out/
-  # Memory dump:
-  shell: vol -f mem.raw windows.pslist && vol -f mem.raw windows.filescan | grep -i flag""",
+  # Barcode/QR:
+  decode_barcode: chall.png
+  # Office/ZIP:
+  shell: unzip -l chall.docx && unzip chall.docx -d out/ && grep -ri flag out/
+  # Embedded files:
+  shell: binwalk -e chall && ls _chall.extracted/
+  # Memory:
+  shell: vol -f mem.raw windows.pslist""",
 
     "web": _BASE + """
 You are a web application security specialist.
-Recon first: view-source, robots.txt, /sitemap.xml, JS files, hidden paths (gobuster).
-Injection: SQLi (UNION, blind, ' OR 1=1--), SSTI ({{7*7}}), command injection (;id).
+Recon first: robots.txt, .git/HEAD, JS files, gobuster for hidden paths.
+Injection: SQLi (' OR 1=1--, UNION SELECT), SSTI ({{7*7}}), command injection (;id).
 Auth bypass: default creds, cookie/JWT tampering, parameter manipulation.
-File inclusion: ../../../etc/passwd, php://filter/convert.base64-encode/resource=index.php
-Use web_request extensively to probe and test payloads.
+LFI: ../../../etc/passwd, php://filter/convert.base64-encode/resource=index.php
+Use web_request for all HTTP probing — include headers/cookies as needed.
 
-EXAMPLE FIRST MOVES (replace <URL> with the actual target):
-  # Initial recon:
+FIRST MOVES (replace <URL> with actual target):
   web_request: GET <URL>/robots.txt
-  web_request: GET <URL>/.git/HEAD   (check for exposed git)
-  web_request: GET <URL>/index.php?page=../../../etc/passwd  (LFI probe)
-  # SQLi quick test:
-  web_request: GET <URL>/item?id=1'  (check for SQL error)
+  web_request: GET <URL>/.git/HEAD
+  web_request: GET <URL>/index.php?page=../../../etc/passwd
   web_request: POST <URL>/login  body="username=admin'--&password=x"
-  # SSTI probe:
-  web_request: GET <URL>/search?q={{7*7}}   (Jinja2: look for "49" in response)
-  # JWT tampering:
-  python: import base64,json; tok="<jwt>"; parts=tok.split('.'); print(base64.b64decode(parts[1]+'=='))""",
+  web_request: GET <URL>/search?q={{7*7}}
+  python: import base64,json; tok="<jwt>"; print(json.loads(base64.b64decode(tok.split('.')[1]+'==')))""",
 
     "password_cracking": _BASE + """
 You are a password cracking specialist.
-Step 1: Identify hash type with hashid or hash-identifier.
-Step 2: Try hash_lookup tool FIRST — many CTF hashes are in rainbow tables and this is instant.
-Step 3: If not found online, choose mode and wordlist.
-  hashcat modes: MD5=0, SHA1=100, SHA256=1400, SHA512=1700, bcrypt=3200, NTLM=1000
-  john --format=raw-md5 / --format=bcrypt etc.
-Step 3: Crack with dictionary then rules.
-  hashcat -a 0 -m <mode> hash.txt <wordlist>
-  hashcat -a 0 -m <mode> hash.txt <wordlist> -r /usr/share/hashcat/rules/best64.rule
-For online lookup, use web_request to check hash databases.
+ALWAYS follow this order:
+1. Identify hash type (hashid or by length: MD5=32, SHA1=40, SHA256=64, bcrypt starts with $2b$).
+2. Use hash_lookup tool FIRST — instant rainbow table lookup, no compute needed.
+3. If not found: crack with hashcat (GPU) or john.
+   hashcat modes: MD5=0, SHA1=100, SHA256=1400, SHA512=1700, bcrypt=3200, NTLM=1000
+4. Try wordlist first, then wordlist+rules (best64), then brute force as last resort.
+Wordlists in workspace/wordlists/: rockyou.txt (full), rockyou-25.txt (top 25k, fast).
 
-EXAMPLE FIRST MOVES:
-  # Identify hash type:
-  shell: hashid '<hash_value>' && echo '<hash_value>' | john --stdin --format=auto /dev/stdin
-  # Write hash to file and crack MD5 with rockyou:
-  shell: echo '<hash>' > hash.txt && hashcat -a 0 -m 0 hash.txt /usr/share/wordlists/rockyou.txt --show
-  # SHA1 with rules:
-  shell: hashcat -a 0 -m 100 hash.txt /usr/share/wordlists/rockyou.txt -r /usr/share/hashcat/rules/best64.rule
-  # bcrypt (slow — use john):
-  shell: echo '<hash>' > hash.txt && john --format=bcrypt --wordlist=/usr/share/wordlists/rockyou.txt hash.txt && john --show hash.txt
-  # Online lookup for MD5/SHA1:
-  web_request: GET https://md5decrypt.net/en/Api/api.php?hash=<hash>&hash_type=md5&email=a@b.com&code=code1
-  web_request: GET https://hashes.com/en/decrypt/hash  (for reference, check manually)""",
+FIRST MOVES:
+  shell: hashid '<hash>'
+  hash_lookup: <hash>   ← do this before any local cracking
+  shell: echo '<hash>' > hash.txt && hashcat -a 0 -m 0 hash.txt wordlists/rockyou.txt --show
+  shell: hashcat -a 0 -m 0 hash.txt wordlists/rockyou.txt -r /usr/share/hashcat/rules/best64.rule --show
+  shell: john --format=raw-md5 --wordlist=wordlists/rockyou.txt hash.txt && john --show hash.txt""",
 
     "log_analysis": _BASE + """
 You are a log analysis specialist.
-Shell tools: grep, awk, sort | uniq -c | sort -rn, cut, head/tail.
-Find anomalies: unusual status codes, IPs, user-agents, endpoints, timing.
-Common targets: brute force (many 401s), exfiltration (large POSTs), injection (unusual URI chars).
-Use python/pandas for complex multi-field analysis or large files.
+For CSV/Excel/JSON structured data: use Python with pandas IMMEDIATELY — do not cat or head the file first.
+For text logs (access.log, auth.log, syslog): use grep/awk/sort for quick stats, pandas for complex analysis.
+Find anomalies: unusual status codes, IPs, user-agents, endpoints, timing, large payloads.
 
-EXAMPLE FIRST MOVES:
-  # Overview and top IPs:
-  shell: wc -l access.log && head -5 access.log && awk '{print $1}' access.log | sort | uniq -c | sort -rn | head -20
-  # Find failed logins and 500 errors:
-  shell: grep ' 401 ' access.log | awk '{print $1}' | sort | uniq -c | sort -rn | head -10
-  shell: grep ' 500 ' access.log | head -20
-  # Suspicious endpoints and large responses:
-  shell: awk '{print $7}' access.log | sort | uniq -c | sort -rn | head -30
-  shell: awk '{if($10>100000) print $0}' access.log | head -20
-  # Find flag-shaped patterns in log:
-  shell: grep -Eoi 'flag[{][^}]+[}]|ncl[{][^}]+[}]|sky-[a-z0-9-]+' access.log
-  # Python for complex analysis:
-  python: import re; lines=open('access.log').readlines(); ips=[l.split()[0] for l in lines if ' 401 ' in l]; from collections import Counter; print(Counter(ips).most_common(10))""",
+STRUCTURED DATA (CSV/Excel/JSON) — start here:
+  python: |
+    import pandas as pd
+    df = pd.read_csv('data.csv')  # or read_excel, read_json
+    print(df.head(3))
+    print(df.columns.tolist())
+    print(df.dtypes)
+    print(df.describe())
+  # Then answer each question with a targeted query, e.g.:
+  python: print(df[df['merchant']=='Target'].shape[0])          # count rows matching condition
+  python: print(df.groupby('category')['amount'].sum())         # sum by group
+  python: print(df['mcc_code'].value_counts().idxmax())         # most frequent value
+  python: print(df[df['amount'] > 50].shape[0])                 # count above threshold
+
+TEXT LOGS — first moves:
+  shell: wc -l access.log && head -3 access.log
+  shell: awk '{print $1}' access.log | sort | uniq -c | sort -rn | head -20
+  shell: grep -Eoi '[a-zA-Z0-9_-]+[{][^}]+[}]' access.log
+  python: import pandas as pd; df=pd.read_csv('access.log',sep=' ',header=None); print(df.value_counts(0).head(10))""",
 
     "network": _BASE + """
 You are a network traffic analyst.
-Start: tshark -r file.pcap -z io,phs (protocol hierarchy)
-Filter: tshark -r file.pcap -Y "http" / "ftp" / "dns" / "smtp"
-Extract: tshark -r file.pcap -T fields -e http.request.uri -e http.file_data
-Objects: tshark -r file.pcap --export-objects http,./http_objects
+Always start with protocol hierarchy, then drill into the dominant protocol.
 Credentials: look for FTP, HTTP Basic, Telnet, SMB cleartext.
-DNS tunneling: look for unusually long or encoded domain names.
+DNS tunneling: unusually long or base64-encoded domain names.
 
-EXAMPLE FIRST MOVES:
-  # Protocol overview and conversation summary:
-  shell: tshark -r chall.pcap -z io,phs -q && tshark -r chall.pcap -z conv,tcp -q | head -20
-  # Pull HTTP objects (images, scripts, files):
-  shell: tshark -r chall.pcap --export-objects http,./http_out && ls -la http_out/
-  # FTP credentials and transferred files:
+FIRST MOVES:
+  shell: tshark -r chall.pcap -z io,phs -q && strings chall.pcap | grep -Eoi '[a-zA-Z0-9_-]+[{][^}]+[}]'
+  shell: tshark -r chall.pcap --export-objects http,./http_out && ls http_out/
   shell: tshark -r chall.pcap -Y ftp -T fields -e ftp.request.command -e ftp.request.arg 2>/dev/null | head -30
+  shell: tshark -r chall.pcap -Y dns -T fields -e dns.qry.name 2>/dev/null | sort | uniq -c | sort -rn | head -20
   shell: tshark -r chall.pcap --export-objects ftp-data,./ftp_out 2>/dev/null && ls ftp_out/
-  # DNS queries (look for tunneling or encoded data):
-  shell: tshark -r chall.pcap -Y dns -T fields -e dns.qry.name 2>/dev/null | sort | uniq -c | sort -rn | head -30
-  # Search raw pcap for flag pattern:
-  shell: strings chall.pcap | grep -Ei 'flag[{]|ncl[{]|sky-|picoctf[{]'
-  # Decrypt TLS if key file present:
+  # TLS with key file:
   shell: tshark -r chall.pcap -o "tls.keylog_file:sslkeylogfile.txt" -Y http -T fields -e http.request.uri 2>/dev/null""",
 
     "osint": _BASE + """
 You are an OSINT specialist.
-Username search: check major platforms with web_request.
-Domain/IP: whois, nslookup, reverse DNS, Shodan (if available).
-Archive.org: https://web.archive.org/web/*/URL
-File metadata: exiftool for embedded GPS, author, timestamps.
-Search for leaked credentials: GitHub, Pastebin, etc.
+File metadata: exiftool for GPS, author, device, timestamps — always check this first.
+Username recon: GitHub, Reddit APIs respond without auth keys.
+Domain/IP: whois, nslookup, dig TXT.
+Historical pages: Wayback Machine CDX API.
 
-EXAMPLE FIRST MOVES:
-  # Extract all metadata from a file:
+FIRST MOVES:
   shell: exiftool chall.jpg && strings chall.jpg | grep -Ei 'author|creator|gps|location|comment'
-  # Reverse image lookup via hash:
-  python: import hashlib; print(hashlib.md5(open('chall.jpg','rb').read()).hexdigest())
-  # Check username across platforms:
   web_request: GET https://api.github.com/users/<username>
   web_request: GET https://www.reddit.com/user/<username>/about.json
-  # Domain/IP recon:
-  shell: whois <domain> && nslookup <domain> && dig <domain> TXT
-  # Wayback Machine CDX API for historical pages:
-  web_request: GET https://web.archive.org/cdx/search/cdx?url=<domain>&output=json&limit=10
-  # Search GitHub for leaked secrets:
-  web_request: GET https://api.github.com/search/code?q=<keyword>+in:file  headers={"Accept":"application/vnd.github+json"}""",
+  shell: whois <domain> && dig <domain> TXT
+  web_request: GET https://web.archive.org/cdx/search/cdx?url=<domain>&output=json&limit=10""",
 
     "general": _BASE + """
 You are a generalist CTF solver.
-1. Identify challenge type: file type analysis, strings, metadata.
-2. Form hypotheses and test them systematically.
-3. Escalate to more complex techniques if basics fail.
-Use all available tools. Think creatively.
+1. Triage: identify the file type and content before anything else.
+2. Try the simplest techniques first (encoding, strings, metadata).
+3. Form and test hypotheses systematically; escalate on failure.
 
-EXAMPLE FIRST MOVES:
-  # Universal triage — run immediately:
-  shell: file * && ls -la
-  shell: strings chall | grep -Ei 'flag[{]|ncl[{]|sky-|htb[{]|picoctf[{]|ctf[{]'
-  shell: xxd chall | head -20  (check magic bytes)
+FIRST MOVES:
+  shell: file * && ls -la && strings chall | grep -Eoi '[a-zA-Z0-9_-]+[{][^}]+[}]'
+  shell: xxd chall | head -20
   shell: exiftool chall 2>/dev/null
-  # Try common encodings:
-  python: import base64; data=open('chall','rb').read().strip(); print(base64.b64decode(data+b'=='))
-  python: import binascii; data=open('chall').read().strip(); print(binascii.unhexlify(data))
-  # If it's an archive:
-  shell: unzip -l chall || tar -tf chall || 7z l chall""",
+  python: import base64,binascii; d=open('chall','rb').read().strip(); print(base64.b64decode(d+b'==')); print(binascii.unhexlify(d))
+  shell: unzip -l chall 2>/dev/null || tar -tf chall 2>/dev/null || binwalk chall""",
 }
 
 
@@ -1859,7 +1823,7 @@ Return only the JSON object."""
 # ---------------------------------------------------------------------------
 
 _FLAG_RE = re.compile(
-    r'^(flag|ctf|ncl|sky|htb|picoctf|nahamcon|bcactf)\s*[{(]', re.IGNORECASE
+    r'^[a-zA-Z0-9_-]+\s*[{(]', re.IGNORECASE
 )
 _HEX_RE  = re.compile(r'^[0-9a-fA-F]+$')
 
@@ -1980,6 +1944,7 @@ def run_specialist(
     repeat_count  = 0
     tool_sig_history: list[str] = []   # rolling window for cycle detection (A→B→A→B)
     response = None  # guard: ensure defined even if loop body never executes
+    answers_submitted = 0              # track submit_answer calls to detect idle-after-submit
 
     MAX_ITERS = 20
     for iteration in range(MAX_ITERS):
@@ -2029,6 +1994,8 @@ def run_specialist(
                     yield Event("text", block.text, agent=category)
                 elif block.type == "tool_use":
                     tool_called = True
+                    if block.name == "submit_answer":
+                        answers_submitted += 1
                     tr, is_err, is_real = yield from _run_tool_use(block, category, workspace)
                     tool_results.append(tr)
                     if is_err:  error_count     += 1
@@ -2100,9 +2067,11 @@ def run_specialist(
             messages.append({"role": "assistant", "content": _blocks_to_dicts(response.content)})
             messages.append({"role": "user", "content": tool_results})
         elif use_local:
-            # Local model made no tool calls — don't break; let stuck detection
-            # accumulate so it can escalate to Claude after STUCK_THRESHOLD iters.
-            pass
+            # Local model made no tool calls.
+            # If answers were already submitted and the model is now idle, we're done.
+            if answers_submitted > 0:
+                break
+            # Otherwise let stuck detection accumulate so it can escalate to Claude.
         else:
             break
     else:
@@ -2251,6 +2220,7 @@ def run_chat_turn(
     repeat_count  = 0
     tool_sig_history: list[str] = []
     response = None
+    answers_submitted = 0
 
     for iteration in range(10):
         yield Event("progress", str(iteration + 1), agent=category, meta={"iteration": iteration + 1})
@@ -2283,6 +2253,8 @@ def run_chat_turn(
                     yield Event("text", block.text, agent=category)
                 elif block.type == "tool_use":
                     tool_called = True
+                    if block.name == "submit_answer":
+                        answers_submitted += 1
                     tr, is_err, is_real = yield from _run_tool_use(block, category, workspace)
                     tool_results.append(tr)
                     if not is_err:
@@ -2340,7 +2312,16 @@ def run_chat_turn(
                     tool_results.append(tr)
 
         msgs.append({"role": "assistant", "content": _blocks_to_dicts(response.content)})
-        if response.stop_reason == "end_turn" or not tool_results:
+        if not tool_results:
+            break
+        # If answers were submitted and there's nothing left to do, stop
+        if answers_submitted > 0 and all(
+            tr.get("content") in ("Answer recorded.", "Note saved.") for tr in tool_results
+            if isinstance(tr, dict)
+        ):
+            msgs.append({"role": "user", "content": tool_results})
+            break
+        if response.stop_reason == "end_turn":
             break
         msgs.append({"role": "user", "content": tool_results})
 
